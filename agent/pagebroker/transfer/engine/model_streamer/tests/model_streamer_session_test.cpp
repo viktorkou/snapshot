@@ -204,6 +204,8 @@ struct Session {
 };
 struct FakeState {
   std::mutex mutex;
+  // CUDA ordinal of each submission, or -1 for a submission to host memory.
+  std::vector<int> submission_devices;
   std::condition_variable changed;
   bool hold_end = false;
   unsigned hold_end_after_submission = 0;
@@ -367,6 +369,7 @@ class ModelStreamerSessionTest : public ::testing::Test {
     state.sources.clear();
     state.submission_sources.clear();
     state.submission_bytes.clear();
+    state.submission_devices.clear();
     state.fault = Fault::NONE;
     state.native_thread = {};
     state.next_id = 0;
@@ -585,10 +588,9 @@ extern "C" int runai_file_streamer_request(
     unsigned* ranges, std::size_t* offsets, std::size_t* sizes, void** destinations,
     RunaiFileStreamerDevice device)
 {
-  EXPECT_EQ(device.type, RUNAI_FILE_STREAMER_DEVICE_CPU);
-  EXPECT_EQ(device.id, 0);
   auto& session = *static_cast<Session*>(value);
   std::unique_lock lock(state.mutex);
+  state.submission_devices.push_back(device.type == RUNAI_FILE_STREAMER_DEVICE_CUDA ? device.id : -1);
   EXPECT_EQ(state.native_thread, std::this_thread::get_id());
   ++state.requests_entered;
   state.changed.notify_all();
@@ -1256,6 +1258,67 @@ TEST_F(ModelStreamerSessionTest, SuccessfulSubmissionReleasesMappingsWhileSessio
     EXPECT_EQ(data, 'd');
   }
   EXPECT_EQ(state.ends, 1U);
+}
+
+TEST_F(ModelStreamerSessionTest, StagingSubmitsToHostMemory)
+{
+  ModelStreamerRestore restore;
+  ASSERT_NO_THROW(restore.Stage(Inventory(), root_ / "restore"));
+  EXPECT_EQ(state.submission_devices, std::vector<int>{-1});
+}
+
+TEST_F(ModelStreamerSessionTest, ReadsObjectsIntoDeviceMemoryWithOneSubmissionPerDevice)
+{
+  // The fake writes through the destinations, so host memory stands in for device memory.
+  char first = 0, second = 0, third = 0;
+  const std::vector<ModelStreamerDeviceRead> reads{
+      {"s3://test-bucket/gpu/7/device-0000.bin", 0, &first, 1},
+      {"s3://test-bucket/gpu/7/device-0001.bin", 3, &second, 1},
+      {"s3://test-bucket/gpu/7/device-0002.bin", 0, &third, 1}};
+  {
+    ModelStreamerRestore restore;
+    ASSERT_NO_THROW(restore.StreamToDevices(reads));
+    EXPECT_FALSE(restore.Failed());
+    EXPECT_EQ(state.ends, 0U);
+  }
+  EXPECT_EQ(state.submission_devices, (std::vector<int>{0, 3}));
+  EXPECT_EQ(state.submission_sources, (std::vector<std::vector<std::string>>{
+      {"s3://test-bucket/gpu/7/device-0000.bin", "s3://test-bucket/gpu/7/device-0002.bin"},
+      {"s3://test-bucket/gpu/7/device-0001.bin"}}));
+  EXPECT_EQ(first, 'd');
+  EXPECT_EQ(second, 'd');
+  EXPECT_EQ(third, 'd');
+  EXPECT_EQ(state.allocation_calls, 0U);
+  EXPECT_EQ(state.ends, 1U);
+}
+
+TEST_F(ModelStreamerSessionTest, DeviceReadFailureReturnsAfterTheSessionEnds)
+{
+  state.fault = Fault::STORAGE;
+  state.hold_end = true;
+  state.ends_entered = 0;
+  char memory = 0;
+  const std::vector<ModelStreamerDeviceRead> reads{{"s3://test-bucket/gpu/7/device-0000.bin", 0, &memory, 1}};
+  ModelStreamerRestore restore(30ms);
+  auto result = std::async(std::launch::async, [&] { restore.StreamToDevices(reads); });
+  const bool ending = WaitForEnd();
+  EXPECT_TRUE(ending);
+  EXPECT_EQ(result.wait_for(0ms), std::future_status::timeout);
+  ReleaseEnd();
+  EXPECT_THROW(result.get(), std::runtime_error);
+  EXPECT_FALSE(restore.Failed());
+}
+
+TEST_F(ModelStreamerSessionTest, RejectsInvalidDeviceReadsWithoutStartingWorker)
+{
+  char memory = 0;
+  ModelStreamerRestore restore;
+  EXPECT_THROW(restore.StreamToDevices(std::vector<ModelStreamerDeviceRead>{{"s3://test-bucket/object", 0, nullptr, 1}}),
+               std::invalid_argument);
+  EXPECT_THROW(restore.StreamToDevices(std::vector<ModelStreamerDeviceRead>{{"s3://test-bucket/object", 0, &memory, 0}}),
+               std::invalid_argument);
+  EXPECT_NO_THROW(restore.StreamToDevices({}));
+  EXPECT_EQ(state.starts, 0U);
 }
 
 TEST_F(ModelStreamerSessionTest, DrainsBeforeReleasingFailures)

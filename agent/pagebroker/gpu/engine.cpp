@@ -259,8 +259,15 @@ struct Artifact::ArtifactState {
       const auto path = "/proc/self/fd/" + std::to_string(participant.directory.get());
       std::string error;
       if (!storage::ReadManifest(path, &participant.manifest, &error) ||
-          !storage::ValidateExtentFiles(path, participant.manifest, &error)) {
+          (!remote && !storage::ValidateExtentFiles(path, participant.manifest, &error))) {
         throw std::runtime_error(error);
+      }
+      if (remote) {
+        for (const auto& file : participant.manifest) {
+          if (remote->Size(pid, file.filename) != file.size) {
+            throw std::runtime_error("GPU extent in the store is missing or has the wrong size");
+          }
+        }
       }
       for (const auto& file : participant.manifest) {
         const auto mapped = std::find_if(mapping.begin(), mapping.end(), [&](const auto& pair) {
@@ -280,13 +287,17 @@ struct Artifact::ArtifactState {
   std::vector<storage::DevicePair> mapping;
   std::vector<CUcheckpointGpuPair> pairs;
   std::vector<PreparedParticipant> participants;
+  std::shared_ptr<RemoteExtents> remote;
   std::atomic<bool> consumed{false};
 };
 
 Artifact::Artifact(int directory_fd, Direction direction, std::vector<uint32_t> captured_pids,
-                   std::vector<std::string> visible_devices, std::vector<DeviceMapping> device_map)
+                   std::vector<std::string> visible_devices, std::vector<DeviceMapping> device_map,
+                   std::shared_ptr<RemoteExtents> remote)
     : state_(std::make_unique<ArtifactState>(directory_fd, direction))
 {
+  Validate(!remote || direction == Direction::Restore, "only a restore reads GPU data from the store");
+  state_->remote = std::move(remote);
   Validate(direction == Direction::Checkpoint || direction == Direction::Restore, "invalid GPU operation direction");
   Validate(!captured_pids.empty() && !visible_devices.empty(), "GPU artifact requires participants and GPUs");
   std::set<uint32_t> pids;
@@ -432,8 +443,8 @@ class GpuEngine::Batch {
   class Operation {
   public:
     Operation(GpuEngineState& engine, PreparedParticipant& prepared, const Participant& target,
-              const Cancellation& cancellation, ParticipantResult& result)
-        : engine_(engine), prepared_(prepared), cancellation_(cancellation), result_(result),
+              const Cancellation& cancellation, ParticipantResult& result, RemoteExtents* remote)
+        : engine_(engine), prepared_(prepared), cancellation_(cancellation), result_(result), remote_(remote),
           cuda_(engine.checkpoint, static_cast<int>(target.target_pid), FileDescriptor::Duplicate(target.pidfd))
     {
       result_.captured_pid = prepared.captured_pid;
@@ -498,6 +509,10 @@ class GpuEngine::Batch {
     void Restore()
     {
       const nvtx3::scoped_range range{"PageBroker participant transfer", nvtx3::payload{prepared_.captured_pid}};
+      if (remote_) {
+        RestoreFromStore();
+        return;
+      }
       for (const auto& job : jobs_) {
         auto transfer = PrepareTransfer(job);
         const auto& data = transfer.data;
@@ -564,6 +579,34 @@ class GpuEngine::Batch {
       const std::string& name;
     };
 
+    // Reads the extents of every device at once: the reader runs the GPUs in parallel.
+    void RestoreFromStore()
+    {
+      auto jobs = jobs_;
+      // Participants take the devices in one order, so that two of them cannot deadlock.
+      std::ranges::sort(jobs, {}, [&](const auto& job) { return owners_[job.device_index]; });
+      std::vector<std::unique_lock<std::timed_mutex>> leases;
+      std::vector<RemoteExtent> extents;
+      uint64_t bytes = 0;
+      const Device* leased = nullptr;
+      for (const auto& job : jobs) {
+        auto& device = *owners_[job.device_index];
+        if (&device != leased) {
+          leases.push_back(AcquireDevice(device.mutex, cancellation_));
+          leased = &device;
+        }
+        const auto& data = view_->perDeviceData[job.device_index];
+        // The reader copies on its own streams, so the driver's stream must be idle first.
+        CheckCuda(cuCtxSetCurrent(device.context.handle), "select remote extent context");
+        CheckCuda(cuStreamSynchronize(data.stream), "wait caller transfer stream");
+        extents.push_back({prepared_.manifest[job.extent_index].filename, static_cast<int>(device.context.device),
+                           static_cast<std::uintptr_t>(data.devPtr), data.size});
+        bytes += data.size;
+      }
+      remote_->Read(prepared_.captured_pid, extents, cancellation_);
+      result_.bytes += bytes;
+    }
+
     Transfer PrepareTransfer(const storage::TransferJob& job)
     {
       auto& device = *owners_[job.device_index];
@@ -575,6 +618,7 @@ class GpuEngine::Batch {
     PreparedParticipant& prepared_;
     const Cancellation& cancellation_;
     ParticipantResult& result_;
+    RemoteExtents* remote_;
     driver::Operation cuda_;
     const CUcheckpointCustomStorageInfo* view_ = nullptr;
     std::vector<Device*> owners_;
@@ -605,7 +649,7 @@ public:
     for (size_t index = 0; index < artifact.participants.size(); ++index) {
       auto& participant = artifact.participants[index];
       operations_.push_back(std::make_unique<Operation>(engine, participant,
-          targets.at(participant.captured_pid), cancellation_, results_[index]));
+          targets.at(participant.captured_pid), cancellation_, results_[index], artifact.remote.get()));
     }
     cancellation_.ThrowIfCancelled();
     claim_ = std::make_unique<TargetClaim>(engine.targets_mutex, engine.active_targets, std::move(host_pids));
@@ -645,6 +689,7 @@ public:
 
   std::vector<ParticipantResult> Restore()
   {
+    const auto reader = artifact_.remote ? artifact_.remote->Hold() : nullptr;
     try {
       for (auto* operation : RestoreSetupSequence()) {
         Begin(*operation);

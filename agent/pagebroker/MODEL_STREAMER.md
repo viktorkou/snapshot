@@ -39,6 +39,7 @@ This example illustrates the schema, not recommended performance settings:
   "restoreBatchBytes": 10000000000,
   "restorePreparationSlots": 3,
   "restorePreallocate": true,
+  "restoreGpuDirect": false,
   "readChunkBytes": 8388608,
   "processGroupSize": 1,
   "s3Reader": {
@@ -62,6 +63,7 @@ Native variable names below omit the common `RUNAI_STREAMER_` prefix.
 | `restoreBatchBytes` | PageBroker batch/admission budget; no native variable | Positive unsigned 64-bit integer in bytes; default 10000000000 (10 GB) |
 | `restorePreparationSlots` | PageBroker preparation capacity; no native variable | Integer, 1–20; default 3 |
 | `restorePreallocate` | PageBroker staging-file reservation; no native variable | JSON boolean; default `true` |
+| `restoreGpuDirect` | PageBroker GPU data source; no native variable | JSON boolean; default `false` |
 | `readChunkBytes` | `CHUNK_BYTESIZE` | Integer, 2 MiB–1 GiB; native S3 reads floor it to 5 MiB |
 | `processGroupSize` | `PROCESS_GROUP_SIZE` | Positive unsigned 32-bit integer |
 | `s3Reader.concurrency` | `OBJ_CONCURRENCY` | Integer, 1–1024 |
@@ -81,8 +83,8 @@ are not accepted by this contract; omit a field/variable to use its fallback.
 
 ## Precedence and compatibility
 
-`restoreBatchBytes`, `restorePreparationSlots` and `restorePreallocate` are
-PageBroker settings with no environment fallback.
+`restoreBatchBytes`, `restorePreparationSlots`, `restorePreallocate` and
+`restoreGpuDirect` are PageBroker settings with no environment fallback.
 For each native tuning field: JSON overrides its native environment variable, then
 PageBroker's existing S3 fallback applies where defined, otherwise the library
 uses its default. The legacy `RUNAI_STREAMER_CONCURRENCY` supplies object-storage
@@ -167,6 +169,31 @@ With any of these settings, the staging volume must hold the entire snapshot.
 With `restorePreallocate: false`, it must hold everything listed above, which
 includes the snapshot.
 
+## GPU data restore
+
+`restoreGpuDirect` is experimental. It controls where a restore reads the GPU
+data of a CustomStorage snapshot from. With `false` (default), PageBroker
+stages every file of the snapshot, and the GPU engine reads the GPU data from
+the staging volume.
+
+With `true`, PageBroker does not stage the GPU data files
+(`gpu/<pid>/device-NNNN.bin`). It stages the other files, which include each
+`gpu/<pid>/manifest.txt`. After the CRIU restore, the GPU engine prepares the
+device memory of each process. Model Streamer then reads the GPU data files
+from the store into that memory. Each GPU has its own Model Streamer session,
+and the sessions read at the same time.
+
+- Admission and the staging volume count only the staged files.
+- `restoreBatchBytes` and `restorePreparationSlots` do not limit these reads.
+- Model Streamer allocates its own pinned host buffers for the copies. This
+  memory is in addition to the buffers of the GPU engine.
+- The `s3Reader` limits apply to each session. A restore to N GPUs can thus
+  use N times the `s3Reader` concurrency, connections, and in-flight memory.
+- A store failure during these reads fails the restore after the CRIU restore.
+  PageBroker then stops the restored processes.
+- A cancelled restore stops the native session. Other restores that read
+  through the same connection at that time fail.
+
 ## Native behavior
 
 `readChunkBytes` controls object-storage reads. The native
@@ -182,5 +209,5 @@ engines; conflicting process options are rejected. Engines cannot independently
 choose different process-wide profiles. Native session admission, destination
 mapping lifetime and cancellation/draining rules remain in force.
 
-GPU staging, registered-buffer controls and Python-only settings are not exposed
-by this CPU destination configuration.
+Registered-buffer controls, the pinned memory mode of GPU destinations and
+Python-only settings are not exposed by this configuration.

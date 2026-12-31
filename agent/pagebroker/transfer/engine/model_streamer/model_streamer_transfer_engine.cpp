@@ -3,12 +3,20 @@
 
 #include "model_streamer_transfer_engine.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <iterator>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
+#include "gpu/remote_extents.hpp"
+#include "gpu/storage_manifest.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 namespace snapshot::pagebroker {
@@ -44,6 +52,15 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
   catch (const std::exception&) {
     throw TransferError(Failure::STORAGE_ERROR, "checkpoint storage operation failed");
   }
+}
+
+// True for gpu/<captured PID>/<extent>: the GPU engine reads the manifest of
+// each directory from staging, and can read the extents from the store.
+bool
+IsGpuDataExtent(const Path& relative_path)
+{
+  return std::distance(relative_path.begin(), relative_path.end()) == 3 &&
+         *relative_path.begin() == gpu::kDataDirectory && relative_path.filename() != gpu::storage::kManifestName;
 }
 
 // The S3 storage that the request names, or null for the startup store.
@@ -98,13 +115,13 @@ ModelStreamerTransferEngine::CreateRestore(const S3Connection& connection) const
 
 // Existing callers keep a replaced wrapper until they finish cleanup.
 std::shared_ptr<ModelStreamerRestore>
-ModelStreamerTransferEngine::AcquireRestore(const S3Connection& connection) const
+ModelStreamerTransferEngine::AcquireRestore(const S3Connection& connection, std::size_t lane) const
 {
   // Declare before the lock so destruction joins the old worker after unlocking.
   std::shared_ptr<ModelStreamerRestore> previous;
   std::lock_guard lock(restore_mutex_);
   for (auto& session : sessions_) {
-    if (session.connection == connection) {
+    if (session.connection == connection && session.lane == lane) {
       if (session.restore->Failed())
         previous = std::exchange(session.restore, CreateRestore(connection));
       ++running_restores_;
@@ -113,7 +130,7 @@ ModelStreamerTransferEngine::AcquireRestore(const S3Connection& connection) cons
   }
   // No limit on the number of connections. A coordinator stays until it fails
   // or no restore runs.
-  const auto& restore = sessions_.emplace_back(connection, CreateRestore(connection)).restore;
+  const auto& restore = sessions_.emplace_back(connection, lane, CreateRestore(connection)).restore;
   ++running_restores_;
   return restore;
 }
@@ -131,8 +148,8 @@ ModelStreamerTransferEngine::ReleaseRestore() const noexcept
 
 class ModelStreamerTransferEngine::RunningRestore {
  public:
-  RunningRestore(const ModelStreamerTransferEngine& engine, const S3Connection& connection)
-      : engine_(engine), restore_(engine.AcquireRestore(connection))
+  RunningRestore(const ModelStreamerTransferEngine& engine, const S3Connection& connection, std::size_t lane = 0)
+      : engine_(engine), restore_(engine.AcquireRestore(connection, lane))
   {
   }
   ~RunningRestore()
@@ -148,6 +165,77 @@ class ModelStreamerTransferEngine::RunningRestore {
  private:
   const ModelStreamerTransferEngine& engine_;
   std::shared_ptr<ModelStreamerRestore> restore_;
+};
+
+class ModelStreamerTransferEngine::DeferredGpuData final : public gpu::RemoteExtents {
+ public:
+  // The engine must outlive this reader: the broker owns both, and destroys its transactions first.
+  DeferredGpuData(const ModelStreamerTransferEngine& engine, S3Connection connection, std::vector<CheckpointFile> files)
+      : engine_(engine), connection_(std::move(connection))
+  {
+    for (auto& file : files)
+      files_.emplace(file.relative_path.generic_string(), std::move(file));
+  }
+
+  std::optional<std::size_t> Size(std::uint32_t captured_pid, const std::string& filename) const override
+  {
+    const auto* file = Find(captured_pid, filename);
+    if (!file)
+      return std::nullopt;
+    return static_cast<std::size_t>(file->size_bytes);
+  }
+
+  std::shared_ptr<void> Hold() override
+  {
+    return std::make_shared<RunningRestore>(engine_, connection_);
+  }
+
+  void Read(std::uint32_t captured_pid, std::span<const gpu::RemoteExtent> extents,
+            const Cancellation& cancellation) override
+  {
+    std::map<int, std::vector<ModelStreamerDeviceRead>> by_device;
+    for (const auto& extent : extents) {
+      const auto* file = Find(captured_pid, extent.filename);
+      if (!file || file->size_bytes != extent.size)
+        throw std::runtime_error("GPU extent in the store is missing or has the wrong size");
+      by_device[extent.device].push_back(
+          {file->source_locator, extent.device, reinterpret_cast<void*>(extent.address), extent.size});
+    }
+    auto stop = Cancellation::ChildOf(cancellation);
+    std::mutex mutex;
+    std::exception_ptr failure;
+    {
+      std::vector<std::jthread> readers;
+      for (const auto& [device, reads] : by_device) {
+        // Lane 0 stages files. Each GPU has its own lane, so that no GPU waits for another.
+        readers.emplace_back([&, lane = static_cast<std::size_t>(device) + 1, &reads = reads] {
+          try {
+            const RunningRestore restore(engine_, connection_, lane);
+            restore->StreamToDevices(reads, stop);
+          }
+          catch (...) {
+            const std::lock_guard lock(mutex);
+            if (!failure)
+              failure = std::current_exception();
+            stop.Cancel();
+          }
+        });
+      }
+    }
+    if (failure)
+      std::rethrow_exception(failure);
+  }
+
+ private:
+  const CheckpointFile* Find(std::uint32_t captured_pid, const std::string& filename) const
+  {
+    const auto file = files_.find((Path(gpu::kDataDirectory) / std::to_string(captured_pid) / filename).generic_string());
+    return file == files_.end() ? nullptr : &file->second;
+  }
+
+  const ModelStreamerTransferEngine& engine_;
+  const S3Connection connection_;
+  std::map<std::string, CheckpointFile> files_;
 };
 
 IoEngine
@@ -166,7 +254,11 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
     const RunningRestore restore(*this, *preparation.s3_connection);
     restore->Stage(preparation.inventory, destination, cancellation);
     cancellation.ThrowIfCancelled();
-    return {destination, destination, filesystem_storage::OpenDirectory(destination)};
+    RestoreAccess access{destination, destination, filesystem_storage::OpenDirectory(destination), nullptr};
+    if (!preparation.deferred_gpu_files.empty())
+      access.gpu_extents = std::make_shared<DeferredGpuData>(*this, *preparation.s3_connection,
+                                                             std::move(preparation.deferred_gpu_files));
+    return access;
   }
   catch (...) {
     RethrowS3TransferError(std::current_exception(), cancellation);
@@ -195,6 +287,13 @@ ModelStreamerTransferEngine::PrepareRestore(const StorageBackend& source, Cancel
     const auto backend = BackendFor(artifact->store_id(), StorageOf(source));
     auto prepared = backend->PrepareRestore(*artifact, metadata_only, mode, cancellation);
     prepared.s3_connection = std::make_shared<const S3Connection>(backend->config().transfer.connection);
+    if (model_streamer_.restore_gpu_direct.value_or(false) && !metadata_only) {
+      auto& files = prepared.inventory.files;
+      const auto staged = std::stable_partition(files.begin(), files.end(),
+                                                [](const auto& file) { return !IsGpuDataExtent(file.relative_path); });
+      prepared.deferred_gpu_files.assign(std::make_move_iterator(staged), std::make_move_iterator(files.end()));
+      files.erase(staged, files.end());
+    }
     return prepared;
   }
   catch (...) {

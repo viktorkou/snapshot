@@ -234,7 +234,7 @@ CreateGpuArtifact(const Transaction& transaction, const GpuRequest& request)
       throw std::invalid_argument("GPU restore requires a restore transaction");
     }
     return std::make_unique<gpu::Artifact>(restore->source_fd(), request.direction,
-        request.captured_pids, request.visible_devices, request.device_map);
+        request.captured_pids, request.visible_devices, request.device_map, restore->gpu_extents());
   }
   const auto* checkpoint = std::get_if<CheckpointTransactionDescriptor>(&transaction.descriptor());
   if (!checkpoint) {
@@ -692,7 +692,8 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
     if (staging_reserved)
       ReleaseStaging(bytes);
     staging_reserved = false;
-    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source)));
+    transaction->set_descriptor(RestoreTransactionDescriptor(access.staging_directory, std::move(access.source),
+        std::move(access.gpu_extents)));
     transaction->set_state(Transaction::State::STAGED);
   }
   catch (const std::exception& error) {

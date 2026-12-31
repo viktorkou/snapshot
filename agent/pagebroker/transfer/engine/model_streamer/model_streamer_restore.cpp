@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -185,7 +186,7 @@ void
 ModelStreamerRestore::StreamerEntry::ReleaseMappings() noexcept
 {
   for (size_t i = 0; i < request.destinations.size(); ++i) {
-    if (request.destinations[i] != MAP_FAILED) {
+    if (!device && request.destinations[i] != MAP_FAILED) {
       munmap(request.destinations[i], request.sizes[i]);
       request.destinations[i] = MAP_FAILED;
     }
@@ -646,7 +647,8 @@ ModelStreamerRestore::SubmitToStreamer(StreamerEntry& entry)
   const int response = runai_file_streamer_request(
       streamer_handle_, &submission_id, static_cast<unsigned>(request.paths.size()), request.paths.data(),
       request.range_counts.data(), request.offsets.data(), request.sizes.data(), request.destinations.data(),
-      RunaiFileStreamerDevice{RUNAI_FILE_STREAMER_DEVICE_CPU, 0});
+      entry.device ? RunaiFileStreamerDevice{RUNAI_FILE_STREAMER_DEVICE_CUDA, *entry.device}
+                   : RunaiFileStreamerDevice{RUNAI_FILE_STREAMER_DEVICE_CPU, 0});
   if (response != 0) {
     const std::runtime_error error("submit Model Streamer restore: " + StreamerError(response));
     if (response == RUNAI_FILE_STREAMER_RESPONSE_UNKNOWN_ERROR || submission_id != 0)
@@ -950,6 +952,53 @@ ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const P
   catch (...) {
     const auto primary = std::current_exception();
     resources_->batch_slots.LeaveLine(&progress);
+    CancelAndDrain(progress);
+    std::rethrow_exception(primary);
+  }
+}
+
+void
+ModelStreamerRestore::StreamToDevices(std::span<const ModelStreamerDeviceRead> reads, Cancellation cancellation)
+{
+  cancellation.ThrowIfCancelled();
+  if (reads.empty())
+    return;
+  std::call_once(start_once_, [this] { worker_ = std::thread([this] { Run(); }); });
+  const CheckpointInventory none;
+  const Path unused;
+  RestoreProgress progress{none, unused, none.files.end(), Cancellation::ChildOf(cancellation),
+                           std::make_shared<RestoreState>(), {}};
+  try {
+    std::map<int, std::shared_ptr<StreamerEntry>> by_device;
+    for (const auto& read : reads) {
+      if (read.destination == nullptr || read.size == 0)
+        throw std::invalid_argument("invalid device read");
+      auto& entry = by_device[read.device];
+      if (!entry) {
+        entry = std::make_shared<StreamerEntry>();
+        entry->restore_state = progress.restore_state;
+        entry->cancellation = progress.stage_stop;
+        entry->device = read.device;
+      }
+      // The locators belong to the caller, which waits here until native access ends.
+      entry->request.paths.push_back(read.source_locator.c_str());
+      entry->request.range_counts.push_back(1);
+      entry->request.offsets.push_back(0);
+      entry->request.sizes.push_back(read.size);
+      entry->request.destinations.push_back(read.destination);
+      entry->completed.push_back(false);
+    }
+    for (auto& [device, entry] : by_device) {
+      progress.submissions.push_back(entry);
+      entry->completion_future = entry->completion.get_future();
+      entry->completion_state = StreamerEntry::CompletionState::Published;
+      QueueSubmission(entry);
+    }
+    while (!progress.submissions.empty())
+      WaitAndRetireFrontBatch(progress);
+  }
+  catch (...) {
+    const auto primary = std::current_exception();
     CancelAndDrain(progress);
     std::rethrow_exception(primary);
   }
