@@ -9,16 +9,23 @@
 namespace snapshot::pagebroker {
 class RestoreTransactionDescriptor {
  public:
-  explicit RestoreTransactionDescriptor(Path staging_directory, FileDescriptor source = FileDescriptor(-1));
+  explicit RestoreTransactionDescriptor(Path staging_directory, FileDescriptor source = FileDescriptor(-1),
+      std::shared_ptr<gpu::RemoteExtents> gpu_extents = nullptr);
 
   const Path& staging_directory() const;
   int source_fd() const
   {
     return source_.get();
   }
+  // Null when the GPU data extents are in the source directory.
+  const std::shared_ptr<gpu::RemoteExtents>& gpu_extents() const
+  {
+    return gpu_extents_;
+  }
 
  private:
   Path staging_directory_;
   FileDescriptor source_;
+  std::shared_ptr<gpu::RemoteExtents> gpu_extents_;
 };
 }  // namespace snapshot::pagebroker

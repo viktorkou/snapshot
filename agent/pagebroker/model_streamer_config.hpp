@@ -33,6 +33,8 @@ struct Options {
   std::optional<std::uint64_t> restore_preparation_slots;
   // PageBroker-owned: reserve each staging file before native reads write it.
   std::optional<bool> restore_preallocate;
+  // PageBroker-owned: read GPU data extents from the store into device memory, without staging them.
+  std::optional<bool> restore_gpu_direct;
   std::optional<std::uint64_t> read_chunk_bytes;
   std::optional<std::uint64_t> process_group_size;
   std::optional<std::uint64_t> s3_concurrency;

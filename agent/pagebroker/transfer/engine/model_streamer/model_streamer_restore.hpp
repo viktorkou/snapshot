@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +36,15 @@ struct ModelStreamerSessionOptions {
   std::string session_token;
   // Passed to the session when set; otherwise the library uses its default.
   std::optional<bool> use_virtual_addressing;
+};
+
+// One whole object to read into device memory.
+struct ModelStreamerDeviceRead {
+  std::string source_locator;
+  // CUDA ordinal. The destination is valid in the primary context of this device.
+  int device = 0;
+  void* destination = nullptr;
+  std::size_t size = 0;
 };
 
 // Lets the coordinators of one process end their native sessions together.
@@ -149,6 +159,11 @@ class ModelStreamerRestore {
   // Requires validated, unique relative paths, parent-first directories and S3 sources.
   // Production inventories come from S3StorageBackend::PrepareRestore().
   void Stage(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation = {});
+  // Reads objects into device memory, in one native submission per device, and
+  // blocks until every copy has drained. The reads hold no batch slot and do
+  // not count in the batch byte budget: they use no staging file. A failure
+  // is reported only after native access to the destinations has ended.
+  void StreamToDevices(std::span<const ModelStreamerDeviceRead> reads, Cancellation cancellation = {});
 
  private:
   friend class ModelStreamerRestoreTestPeer;
@@ -191,6 +206,9 @@ class ModelStreamerRestore {
     } request;
 
     std::shared_ptr<RestoreState> restore_state;
+    // CUDA ordinal of the destinations, which are then device memory that the
+    // entry does not own. Unset for the staging files that the entry maps.
+    std::optional<int> device;
     uintmax_t bytes = 0;
     // Set while the entry holds a batch slot. The slots outlive the entry: the
     // coordinator that owns both holds them.

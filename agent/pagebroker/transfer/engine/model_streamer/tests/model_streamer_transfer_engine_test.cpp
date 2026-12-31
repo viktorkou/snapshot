@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <streamer/streamer.h>
+#include "gpu/remote_extents.hpp"
 #include "tests/temporary_directory.hpp"
 
 namespace fs = std::filesystem;
@@ -64,6 +65,10 @@ bool end_entered = false;
 constexpr char kEndpointKey[] = "endpoint";
 std::map<std::string, std::string> configured;
 std::vector<std::string> configured_endpoints;
+// CUDA ordinal of each submission, or -1 for a submission to host memory.
+std::vector<int> submission_devices;
+// Replaces the checkpoint index that the store of a request returns.
+const char* request_index = nullptr;
 
 class ScopedEnvironment {
  public:
@@ -101,6 +106,8 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     credential_status = credential_calls = 0;
     configured.clear();
     configured_endpoints.clear();
+    submission_devices.clear();
+    request_index = nullptr;
     fake_s3_root.clear();
     hold_end = end_entered = false;
     options_.connection.region = "test-region";
@@ -194,12 +201,11 @@ runai_file_streamer_request(
     void** range_destinations,
     RunaiFileStreamerDevice device)
 {
-  EXPECT_EQ(device.type, RUNAI_FILE_STREAMER_DEVICE_CPU);
-  EXPECT_EQ(device.id, 0);
   auto& streamer = *static_cast<FakeStreamer*>(value);
   RunaiFileStreamerSubmissionId submission_id;
   {
     std::lock_guard lock(native_mutex);
+    submission_devices.push_back(device.type == RUNAI_FILE_STREAMER_DEVICE_CUDA ? device.id : -1);
     submission_id = ++next_submission_id;
     native_changed.notify_all();
   }
@@ -940,7 +946,7 @@ __wrap__ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS
     S3Client*, const S3ObjectLocation& object, std::size_t, Cancellation)
 {
   EXPECT_EQ(object.key, "artifacts/content-1/containers/main/index.json");
-  return kRequestIndex;
+  return request_index ? request_index : kRequestIndex;
 }
 
 // The restore that the engine prepares for a request reads with the connection
@@ -965,6 +971,113 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectio
   std::ifstream restored(root_.path() / "restored" / "data");
   EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "requested");
   EXPECT_EQ(starts, 1);
+  EXPECT_EQ(submission_devices, std::vector<int>{-1});
+}
+
+namespace {
+constexpr char kGpuIndex[] =
+    R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,)"
+    R"("directories":[{"path":"gpu","mode":448},{"path":"gpu/7","mode":448}],)"
+    R"("files":[{"path":"gpu/7/device-0000.bin","mode":384,"size":9},{"path":"gpu/7/manifest.txt","mode":384,"size":7},)"
+    R"({"path":"manifest.yaml","mode":384,"size":8}]})";
+
+void
+WriteGpuPayload(const fs::path& root)
+{
+  const auto payload = root / "artifacts/content-1/containers/main/data";
+  fs::create_directories(payload / "gpu/7");
+  std::ofstream(payload / "gpu/7/device-0000.bin") << "gpu-bytes";
+  std::ofstream(payload / "gpu/7/manifest.txt") << "extents";
+  std::ofstream(payload / "manifest.yaml") << "manifest";
+}
+}  // namespace
+
+TEST_F(ModelStreamerTransferEngineTest, StagesGpuDataExtentsByDefault)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  request_index = kGpuIndex;
+  WriteGpuPayload(root_.path());
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  EXPECT_TRUE(prepared.deferred_gpu_files.empty());
+  EXPECT_EQ(prepared.inventory.size_bytes(), 24U);
+  const auto access = engine.StageRestore(std::move(prepared), root_.path() / "restored");
+  EXPECT_FALSE(access.gpu_extents);
+  EXPECT_EQ(fs::file_size(root_.path() / "restored/gpu/7/device-0000.bin"), 9U);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RestoreGpuDirectReadsGpuDataExtentsFromTheStoreIntoDeviceMemory)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  request_index = kGpuIndex;
+  WriteGpuPayload(root_.path());
+  model_streamer::settings::Options settings;
+  settings.restore_gpu_direct = true;
+  ModelStreamerTransferEngine engine(options_, settings);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  ASSERT_EQ(prepared.deferred_gpu_files.size(), 1U);
+  // Admission counts only what the restore stages.
+  EXPECT_EQ(prepared.inventory.size_bytes(), 15U);
+  const auto access = engine.StageRestore(std::move(prepared), root_.path() / "restored");
+  EXPECT_TRUE(fs::exists(root_.path() / "restored/gpu/7/manifest.txt"));
+  EXPECT_FALSE(fs::exists(root_.path() / "restored/gpu/7/device-0000.bin"));
+  ASSERT_TRUE(access.gpu_extents);
+  EXPECT_EQ(access.gpu_extents->Size(7, "device-0000.bin"), 9U);
+  EXPECT_FALSE(access.gpu_extents->Size(8, "device-0000.bin"));
+  EXPECT_FALSE(access.gpu_extents->Size(7, "manifest.txt"));
+  EXPECT_EQ(ends, 1);
+
+  // The fake writes through the destination, so host memory stands in for device memory.
+  std::string memory(9, '\0');
+  std::string other(9, '\0');
+  // Each GPU reads in its own session, and the sessions run together.
+  expect_serial_starts = false;
+  {
+    const auto reader = access.gpu_extents->Hold();
+    const std::vector<gpu::RemoteExtent> extents{
+        {"device-0000.bin", 2, reinterpret_cast<std::uintptr_t>(memory.data()), memory.size()},
+        {"device-0000.bin", 5, reinterpret_cast<std::uintptr_t>(other.data()), other.size()}};
+    EXPECT_NO_THROW(access.gpu_extents->Read(7, extents, {}));
+    EXPECT_EQ(starts, 3);
+    EXPECT_EQ(ends, 1);
+    // A later read of a GPU uses the session that the GPU has.
+    EXPECT_NO_THROW(access.gpu_extents->Read(7, extents, {}));
+    EXPECT_EQ(starts, 3);
+    const std::vector<gpu::RemoteExtent> truncated{
+        {"device-0000.bin", 2, reinterpret_cast<std::uintptr_t>(memory.data()), memory.size() - 1}};
+    EXPECT_THROW(access.gpu_extents->Read(7, truncated, {}), std::runtime_error);
+  }
+  EXPECT_EQ(memory, "gpu-bytes");
+  EXPECT_EQ(other, "gpu-bytes");
+  std::ranges::sort(submission_devices);
+  EXPECT_EQ(submission_devices, (std::vector<int>{-1, 2, 2, 5, 5}));
+  EXPECT_EQ(starts, 3);
+  EXPECT_EQ(ends, 3);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RestoreGpuDirectStagesTheManifestOfAMetadataRequest)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  request_index = kGpuIndex;
+  WriteGpuPayload(root_.path());
+  model_streamer::settings::Options settings;
+  settings.restore_gpu_direct = true;
+  ModelStreamerTransferEngine engine(options_, settings);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+
+  const auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, true, TransferMode::Staged);
+  EXPECT_TRUE(prepared.deferred_gpu_files.empty());
+  EXPECT_EQ(prepared.inventory.files.size(), 1U);
 }
 
 TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepare)

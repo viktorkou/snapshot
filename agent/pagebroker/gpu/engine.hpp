@@ -12,6 +12,7 @@
 
 #include "cancellation.hpp"
 #include "errors.hpp"
+#include "remote_extents.hpp"
 
 namespace snapshot::pagebroker::gpu {
 // Serialize transfers for one GPU while honoring cancellation.
@@ -53,11 +54,13 @@ struct ParticipantResult {
 
 // Construct when GPU execution starts. Retains the artifact directory and
 // validates restore files. The broker keeps it until Commit or Abort finishes.
+// With remote extents, a restore reads its manifests from the directory and
+// its GPU data from the store.
 class Artifact {
  public:
   Artifact(int directory_fd, Direction direction,
            std::vector<uint32_t> captured_pids, std::vector<std::string> visible_devices,
-           std::vector<DeviceMapping> device_map = {});
+           std::vector<DeviceMapping> device_map = {}, std::shared_ptr<RemoteExtents> remote = nullptr);
   ~Artifact();
   Artifact(const Artifact&) = delete;
   Artifact& operator=(const Artifact&) = delete;

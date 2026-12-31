@@ -283,6 +283,18 @@ TEST_F(ModelStreamerConfigTest, RestorePreallocationIsLocalAndOptional)
   EXPECT_THROW(ParseConfig(R"({"restorePreallocate":"false"})"), std::invalid_argument);
 }
 
+TEST_F(ModelStreamerConfigTest, ParsesRestoreGpuDirectWithoutNativeEnvironment)
+{
+  EXPECT_FALSE(ParseConfig("{}").restore_gpu_direct);
+  for (const bool value : {false, true}) {
+    const auto options = ResolveOptions(ParseConfig(std::string(R"({"restoreGpuDirect":)") +
+                                                    (value ? "true" : "false") + "}"));
+    EXPECT_EQ(options.restore_gpu_direct, value);
+    EXPECT_TRUE(options.NativeEnvironment().empty());
+  }
+  EXPECT_THROW(ParseConfig(R"({"restoreGpuDirect":1})"), std::invalid_argument);
+}
+
 TEST_F(ModelStreamerConfigTest, RejectsMalformedConfigurationWithoutEchoingValues)
 {
   for (const auto* text : {

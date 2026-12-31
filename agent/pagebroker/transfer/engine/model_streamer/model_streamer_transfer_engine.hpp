@@ -32,11 +32,13 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   IoEngine type() const override;
 
   // Loads and validates the published index and payload keys for staging.
+  // With restoreGpuDirect, leaves the GPU data extents out of the inventory.
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation = {},
       const PublishedArtifact* artifact = nullptr, bool metadata_only = false,
       TransferMode mode = TransferMode::Staged) const override;
 
-  // Streams prepared S3 objects into owned local staging.
+  // Streams prepared S3 objects into owned local staging. Returns a reader
+  // for the GPU data extents that the preparation left out.
   // Requires preparation from this engine's PrepareRestore.
   RestoreAccess StageRestore(PreparedRestore preparation, const Path& destination,
       Cancellation cancellation = {}) const override;
@@ -68,19 +70,22 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   // call, else the startup store.
   std::shared_ptr<const S3StorageBackend> BackendFor(const std::string& store_id, const S3Storage* storage) const;
 
-  // One native restore session and the connection it is fixed to.
+  // One native restore session and the connection it is fixed to. A native
+  // session runs its submissions in turn, so reads that must run together
+  // take different lanes of one connection.
   struct RestoreSession {
     S3Connection connection;
+    std::size_t lane;
     std::shared_ptr<ModelStreamerRestore> restore;
   };
 
   // Creates a coordinator for native restore submissions to one connection.
   std::shared_ptr<ModelStreamerRestore> CreateRestore(const S3Connection& connection) const;
 
-  // Returns the coordinator of the connection: a healthy one is reused, a
-  // failed one is replaced, and a new connection gets its own. Counts the
+  // Returns the coordinator of the connection and lane: a healthy one is
+  // reused, a failed one is replaced, and a new pair gets its own. Counts the
   // caller as a running restore; pair it with ReleaseRestore().
-  std::shared_ptr<ModelStreamerRestore> AcquireRestore(const S3Connection& connection) const;
+  std::shared_ptr<ModelStreamerRestore> AcquireRestore(const S3Connection& connection, std::size_t lane = 0) const;
 
   // Ends one running restore. After the last one, destroys every coordinator,
   // so that an idle PageBroker holds no native session or worker. The caller
@@ -89,6 +94,8 @@ class ModelStreamerTransferEngine final : public TransferEngine {
 
   // Holds the coordinator of one restore from AcquireRestore() to ReleaseRestore().
   class RunningRestore;
+  // Reads the GPU data extents that a restore did not stage.
+  class DeferredGpuData;
   const S3TransferOptions defaults_;
   const model_streamer::settings::Options model_streamer_;
   // Counts the S3 operations of every store, so that uploadActiveFiles and the
